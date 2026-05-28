@@ -1,7 +1,14 @@
 #![windows_subsystem = "windows"]
 #[cfg(not(target_env = "msvc"))]
 use std::ffi::{CStr, c_char};
-use std::{collections::HashMap, error::Error, ops::RangeInclusive, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    error::Error,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::Parser;
 use const_format::formatcp;
@@ -44,6 +51,7 @@ mod gallery_downloader;
 mod logger;
 mod metrics;
 mod middleware;
+mod rclone_manager;
 mod route;
 mod rpc;
 mod server;
@@ -148,9 +156,85 @@ struct Args {
     /// Experimental HTTP3
     #[arg(long, default_value_t = false)]
     enable_h3: bool,
+
+    /// Enable experimental managed rclone remote cache mode
+    #[arg(long, default_value_t = false)]
+    remote_cache_rclone: bool,
+
+    /// rclone binary path for managed remote cache mode
+    #[arg(long, default_value_t = String::from("rclone"))]
+    rclone_bin: String,
+
+    /// rclone config file path for managed remote cache mode
+    #[arg(long)]
+    rclone_config: Option<String>,
+
+    /// rclone remote root for cache objects, for example gdrive:hath-cache
+    #[arg(long)]
+    rclone_remote: Option<String>,
+
+    /// Managed rclone HTTP serve address; must be loopback. Omit to auto-select.
+    #[arg(long)]
+    rclone_addr: Option<String>,
+
+    /// Managed rclone RC address for health/shutdown/VFS operations; must be loopback. Omit to auto-select.
+    #[arg(long)]
+    rclone_rc_addr: Option<String>,
+
+    /// Managed rclone startup timeout in seconds
+    #[arg(long, default_value_t = 20)]
+    rclone_startup_timeout: u64,
+
+    /// Optional rclone VFS/cache scratch directory
+    #[arg(long)]
+    rclone_vfs_cache_dir: Option<String>,
 }
 
-type DownloadState = Mutex<HashMap<[u8; 20], (watch::Receiver<Option<Arc<TempPath>>>, Arc<watch::Sender<u64>>)>>;
+impl Args {
+    fn rclone_manager_config(&self) -> Result<Option<rclone_manager::RcloneConfig>, std::io::Error> {
+        if !self.remote_cache_rclone {
+            return Ok(None);
+        }
+
+        let config = self.rclone_config.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "--remote-cache-rclone requires --rclone-config <path>")
+        })?;
+        let remote = self.rclone_remote.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "--remote-cache-rclone requires --rclone-remote <remote:path>")
+        })?;
+
+        Ok(Some(rclone_manager::RcloneConfig::new(
+            PathBuf::from(&self.rclone_bin),
+            PathBuf::from(config),
+            remote.clone(),
+            self.rclone_addr.as_deref(),
+            self.rclone_rc_addr.as_deref(),
+            Some(Duration::from_secs(self.rclone_startup_timeout)),
+            self.rclone_vfs_cache_dir.as_ref().map(PathBuf::from),
+        )?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CacheDownloadStatus {
+    Pending,
+    Progress(u64),
+    Complete,
+    NotFound,
+    RemoteFailed,
+}
+
+impl CacheDownloadStatus {
+    pub(crate) fn progress_bytes(self) -> u64 {
+        match self {
+            Self::Progress(bytes) => bytes,
+            Self::Complete => u64::MAX,
+            Self::Pending | Self::NotFound | Self::RemoteFailed => 0,
+        }
+    }
+}
+
+type DownloadState = Mutex<HashMap<[u8; 20], (watch::Receiver<Option<Arc<TempPath>>>, Arc<watch::Sender<CacheDownloadStatus>>)>>;
 
 pub struct AppState {
     reqwest: reqwest::Client,
@@ -193,7 +277,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     create_dirs(vec![&args.data_dir, &args.cache_dir, &args.log_dir, &args.temp_dir, &args.download_dir]).await?;
 
     // Init logger
-    let mut logger = Logger::init(args.log_dir).unwrap();
+    let mut logger = Logger::init(&args.log_dir).unwrap();
     logger
         .config()
         .write_info(!args.disable_logging)
@@ -235,15 +319,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (shutdown_send, shutdown_recv) = mpsc::unbounded_channel::<()>();
     let settings = client.settings();
     logger.config().write_info(!settings.disable_logging());
-    let cache_manager = CacheManager::new(
-        CacheConfig::new(args.data_dir, args.cache_dir, args.temp_dir),
-        settings.clone(),
-        &init_settings,
-        args.force_background_scan,
-        shutdown_send.clone(),
-        metrics.clone(),
-    )
-    .await?;
+    let rclone_manager = match args.rclone_manager_config()? {
+        Some(config) => {
+            let manager = Arc::new(rclone_manager::RcloneManager::start(config).await?);
+            info!("Managed rclone endpoints: serve={}, rc={}", manager.base_url(), manager.rc_url());
+            Some(manager)
+        }
+        None => None,
+    };
+    let cache_config = CacheConfig::new(&args.data_dir, &args.cache_dir, &args.temp_dir);
+    let cache_manager = if let Some(manager) = &rclone_manager {
+        CacheManager::new_rclone(cache_config, manager.clone(), metrics.clone()).await?
+    } else {
+        CacheManager::new(
+            cache_config,
+            settings.clone(),
+            &init_settings,
+            args.force_background_scan,
+            shutdown_send.clone(),
+            metrics.clone(),
+        )
+        .await?
+    };
 
     // Proxy
     let proxy = match args.proxy.as_ref().map(Proxy::all) {
@@ -410,6 +507,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     info!("Shutdown in progress - please wait");
     sleep(Duration::from_secs(15)).await;
     server.shutdown().await;
+    if let Some(rclone_manager) = &rclone_manager {
+        rclone_manager.shutdown().await;
+    }
     cache_manager.save_state().await;
     logger.shutdown().await;
     Ok(())

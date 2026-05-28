@@ -35,6 +35,12 @@ pub struct Metrics {
     pub cache_capacity: Gauge,
     pub cache_count: Gauge<u64, AtomicU64>,
     pub cache_size: Gauge<u64, AtomicU64>,
+    pub remote_cache_hit: Counter,
+    pub remote_cache_miss: Counter,
+    pub remote_cache_failure: Counter,
+    pub remote_cache_import: Counter,
+    pub remote_cache_import_failure: Counter,
+    pub remote_cache_import_duration: Histogram,
     pub download_count: Counter,
     pub download_file_count: Counter,
     pub download_size: Counter,
@@ -75,6 +81,33 @@ impl Metrics {
         registry.register_with_unit("cache_capacity", "Cache capacity", Bytes, cache_capacity.clone());
         registry.register("static_range", "Static range", static_range.clone());
 
+        // Remote cache metrics
+        let remote_cache_hit = Counter::default();
+        let remote_cache_miss = Counter::default();
+        let remote_cache_failure = Counter::default();
+        let remote_cache_import = Counter::default();
+        let remote_cache_import_failure = Counter::default();
+        let remote_cache_import_duration = Histogram::new([0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0]);
+        registry.register("remote_cache_hit", "Number of managed rclone remote cache hits", remote_cache_hit.clone());
+        registry.register("remote_cache_miss", "Number of managed rclone remote cache misses", remote_cache_miss.clone());
+        registry.register("remote_cache_failure", "Number of managed rclone remote cache backend failures", remote_cache_failure.clone());
+        registry.register(
+            "remote_cache_import",
+            "Number of files imported into the managed rclone remote cache",
+            remote_cache_import.clone(),
+        );
+        registry.register(
+            "remote_cache_import_failure",
+            "Number of managed rclone remote cache import failures",
+            remote_cache_import_failure.clone(),
+        );
+        registry.register_with_unit(
+            "remote_cache_import_duration",
+            "Histogram of managed rclone remote cache import duration",
+            Seconds,
+            remote_cache_import_duration.clone(),
+        );
+
         // H@H downloader metrics
         let download_count = Counter::default();
         let download_file_count = Counter::default();
@@ -101,6 +134,12 @@ impl Metrics {
             cache_capacity,
             cache_count,
             cache_size,
+            remote_cache_hit,
+            remote_cache_miss,
+            remote_cache_failure,
+            remote_cache_import,
+            remote_cache_import_failure,
+            remote_cache_import_duration,
             download_count,
             download_file_count,
             download_size,

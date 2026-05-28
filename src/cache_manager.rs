@@ -2,13 +2,13 @@ use std::{
     collections::HashMap,
     fmt::Display,
     fs::Metadata,
-    io::Error,
+    io::{Error, ErrorKind},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_stream::stream;
@@ -18,10 +18,14 @@ use chrono::{DateTime, TimeDelta, Utc};
 use const_hex::decode_to_array;
 use filesize::{file_real_size, file_real_size_fast};
 use filetime::{FileTime, set_file_mtime};
-use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
+use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use log::{debug, error, info, warn};
 use mime::Mime;
 use parking_lot::Mutex;
+use reqwest::{
+    StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE},
+};
 use serde::{Deserialize, Serialize};
 use tempfile::TempPath;
 use tokio::{
@@ -29,7 +33,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     runtime::{Builder, Handle, Runtime},
     spawn,
-    sync::mpsc::{UnboundedSender, channel},
+    sync::{
+        Semaphore,
+        mpsc::{UnboundedSender, channel},
+    },
     task::{block_in_place, spawn_blocking},
     time::{MissedTickBehavior, interval},
 };
@@ -38,12 +45,27 @@ use tokio_stream::wrappers::ReadDirStream;
 use crate::{
     file_reader::FileReader,
     metrics::Metrics,
+    rclone_manager::RcloneManager,
     rpc::{InitSettings, Settings},
+    util::create_http_client,
 };
 
 const SIZE_100MB: u64 = 100 * 1024 * 1024;
+const RCLONE_REMOTE_GET_TIMEOUT: Duration = Duration::from_secs(30);
+const RCLONE_COPYTO_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const RCLONE_FORGET_TIMEOUT: Duration = Duration::from_secs(5);
+const RCLONE_IMPORT_CONCURRENCY: usize = 2;
 
 pub struct CacheManager {
+    backend: CacheBackend,
+}
+
+enum CacheBackend {
+    Local(Arc<LocalCacheManager>),
+    Rclone(Arc<RcloneCacheManager>),
+}
+
+struct LocalCacheManager {
     cache_dir: PathBuf,
     cache_state: Mutex<HashMap<String, CacheState>>,
     cache_state_path: PathBuf,
@@ -51,6 +73,14 @@ pub struct CacheManager {
     size_limit: AtomicU64,
     io_pool: Option<Runtime>,
     metrics: Arc<Metrics>,
+}
+
+struct RcloneCacheManager {
+    manager: Arc<RcloneManager>,
+    temp_dir: PathBuf,
+    http: reqwest::Client,
+    metrics: Arc<Metrics>,
+    import_semaphore: Arc<Semaphore>,
 }
 
 pub struct CacheConfig {
@@ -67,7 +97,11 @@ pub enum CacheFileResult<S> {
     Partial(S),
     /// File not found or error
     NotFound,
+    /// Backend failure that should not be treated as a cache miss
+    Fatal(Error),
 }
+
+pub type CacheStream = futures::stream::BoxStream<'static, Result<Bytes, Error>>;
 
 #[derive(Serialize, Deserialize)]
 struct CacheState {
@@ -108,7 +142,7 @@ impl Default for CacheState {
     }
 }
 
-impl Drop for CacheManager {
+impl Drop for LocalCacheManager {
     fn drop(&mut self) {
         // IO Pool need shutdown in blocking context
         if let Some(io_pool) = self.io_pool.take() {
@@ -118,6 +152,241 @@ impl Drop for CacheManager {
 }
 
 impl CacheManager {
+    pub async fn new(
+        config: CacheConfig,
+        settings: Arc<Settings>,
+        init_settings: &InitSettings,
+        force_background_scan: bool,
+        shutdown: UnboundedSender<()>,
+        metrics: Arc<Metrics>,
+    ) -> Result<Arc<Self>, Error> {
+        let local = LocalCacheManager::new(config, settings, init_settings, force_background_scan, shutdown, metrics).await?;
+        Ok(Arc::new(Self {
+            backend: CacheBackend::Local(local),
+        }))
+    }
+
+    pub async fn new_rclone(config: CacheConfig, manager: Arc<RcloneManager>, metrics: Arc<Metrics>) -> Result<Arc<Self>, Error> {
+        let rclone = RcloneCacheManager::new(config, manager, metrics).await?;
+        Ok(Arc::new(Self {
+            backend: CacheBackend::Rclone(rclone),
+        }))
+    }
+
+    pub async fn create_temp_file(&self) -> TempPath {
+        match &self.backend {
+            CacheBackend::Local(local) => local.create_temp_file().await,
+            CacheBackend::Rclone(rclone) => rclone.create_temp_file().await,
+        }
+    }
+
+    pub async fn get_file(self: &Arc<Self>, info: &CacheFileInfo, offset: Option<u64>) -> CacheFileResult<CacheStream> {
+        match &self.backend {
+            CacheBackend::Local(local) => local.get_file(info, offset).await,
+            CacheBackend::Rclone(rclone) => rclone.get_file(info, offset).await,
+        }
+    }
+
+    pub async fn import_cache(&self, info: &CacheFileInfo, file_path: &TempPath) -> Result<(), Error> {
+        match &self.backend {
+            CacheBackend::Local(local) => local.import_cache(info, file_path).await,
+            CacheBackend::Rclone(rclone) => rclone.import_cache(info, file_path).await,
+        }
+    }
+
+    pub async fn remove_cache(&self, info: &CacheFileInfo) -> Option<()> {
+        match &self.backend {
+            CacheBackend::Local(local) => local.remove_cache(info).await,
+            CacheBackend::Rclone(rclone) => rclone.remove_cache(info).await,
+        }
+    }
+
+    pub fn update_settings(&self, settings: Arc<Settings>) {
+        match &self.backend {
+            CacheBackend::Local(local) => local.update_settings(settings),
+            CacheBackend::Rclone(rclone) => rclone.update_settings(settings),
+        }
+    }
+
+    pub async fn save_state(&self) {
+        match &self.backend {
+            CacheBackend::Local(local) => local.save_state().await,
+            CacheBackend::Rclone(rclone) => rclone.save_state().await,
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self.backend, CacheBackend::Rclone(_))
+    }
+}
+
+impl RcloneCacheManager {
+    async fn new(config: CacheConfig, manager: Arc<RcloneManager>, metrics: Arc<Metrics>) -> Result<Arc<Self>, Error> {
+        clean_temp_dir(&config.temp_dir).await;
+        let http = create_http_client(RCLONE_REMOTE_GET_TIMEOUT, None);
+
+        info!("Using managed rclone remote cache backend; local cache scan/LRU is disabled in this mode");
+        Ok(Arc::new(Self {
+            manager,
+            temp_dir: config.temp_dir,
+            http,
+            metrics,
+            import_semaphore: Arc::new(Semaphore::new(RCLONE_IMPORT_CONCURRENCY)),
+        }))
+    }
+
+    async fn create_temp_file(&self) -> TempPath {
+        let temp_dir = self.temp_dir.clone();
+        spawn_blocking(|| {
+            tempfile::Builder::new()
+                .prefix("proxyfile_")
+                .tempfile_in(temp_dir)
+                .unwrap()
+                .into_temp_path()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn get_file(&self, info: &CacheFileInfo, offset: Option<u64>) -> CacheFileResult<CacheStream> {
+        if let Err(err) = self.manager.ensure_running() {
+            self.metrics.remote_cache_failure.inc();
+            return CacheFileResult::Fatal(err);
+        }
+        let relative_path = match slash_path(&info.cache_relative_path()) {
+            Ok(path) => path,
+            Err(err) => return CacheFileResult::Fatal(err),
+        };
+        let url = format!("{}/{}", self.manager.base_url(), url_path(&relative_path));
+        let mut request = self.http.get(url);
+        if let Some(offset) = offset {
+            request = request.header(RANGE, format!("bytes={offset}-"));
+        }
+
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                self.metrics.remote_cache_failure.inc();
+                return CacheFileResult::Fatal(Error::other(format!("rclone remote GET failed: {err}")));
+            }
+        };
+
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            self.metrics.remote_cache_miss.inc();
+            return CacheFileResult::NotFound;
+        }
+
+        let file_size = info.size() as u64;
+        if let Some(offset) = offset {
+            if status != StatusCode::PARTIAL_CONTENT {
+                self.metrics.remote_cache_failure.inc();
+                return CacheFileResult::Fatal(Error::other(format!("rclone range GET returned unexpected status {status}; expected 206")));
+            }
+            if let Err(err) = validate_partial_response(response.headers(), offset, file_size) {
+                self.metrics.remote_cache_failure.inc();
+                return CacheFileResult::Fatal(err);
+            }
+            self.metrics.remote_cache_hit.inc();
+            CacheFileResult::Partial(response.bytes_stream().map_err(Error::other).boxed())
+        } else {
+            if status != StatusCode::OK {
+                self.metrics.remote_cache_failure.inc();
+                return CacheFileResult::Fatal(Error::other(format!("rclone full GET returned unexpected status {status}; expected 200")));
+            }
+            if let Err(err) = validate_full_response(response.headers(), file_size) {
+                self.metrics.remote_cache_failure.inc();
+                return CacheFileResult::Fatal(err);
+            }
+            self.metrics.remote_cache_hit.inc();
+            CacheFileResult::Full(response.bytes_stream().map_err(Error::other).boxed())
+        }
+    }
+
+    async fn import_cache(&self, info: &CacheFileInfo, file_path: &TempPath) -> Result<(), Error> {
+        let _permit = self.import_semaphore.clone().acquire_owned().await.map_err(Error::other)?;
+        let import_start = Instant::now();
+        let relative_path = slash_path(&info.cache_relative_path())?;
+        let remote_path = self.remote_object_path(&relative_path);
+        if let Err(err) = self.manager.copyto(file_path, &remote_path, RCLONE_COPYTO_TIMEOUT).await {
+            self.metrics.remote_cache_import_failure.inc();
+            return Err(err);
+        }
+        if let Err(err) = self.manager.vfs_forget_all(RCLONE_FORGET_TIMEOUT).await {
+            self.metrics.remote_cache_import_failure.inc();
+            return Err(err);
+        }
+        if let Err(err) = self.validate_remote_visible(&relative_path, info.size() as u64).await {
+            self.metrics.remote_cache_import_failure.inc();
+            return Err(err);
+        }
+        self.metrics.remote_cache_import.inc();
+        self.metrics
+            .remote_cache_import_duration
+            .observe(import_start.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    async fn remove_cache(&self, _info: &CacheFileInfo) -> Option<()> {
+        // Remote quota/LRU/delete semantics are intentionally out of scope for v1.
+        None
+    }
+
+    fn update_settings(&self, _settings: Arc<Settings>) {
+        // Remote quota/LRU is intentionally out of scope; do not map local size limits to remote state.
+    }
+
+    async fn save_state(&self) {
+        // Remote mode has no local cache_state.dat to persist.
+    }
+
+    fn remote_object_path(&self, relative_path: &str) -> String {
+        format!("{}/{}", self.manager.config().remote.trim_end_matches('/'), relative_path)
+    }
+
+    async fn validate_remote_visible(&self, relative_path: &str, file_size: u64) -> Result<(), Error> {
+        let url = format!("{}/{}", self.manager.base_url(), url_path(relative_path));
+        let response = if file_size == 0 {
+            self.http.get(url).send().await.map_err(Error::other)?
+        } else {
+            self.http.get(url).header(RANGE, "bytes=0-0").send().await.map_err(Error::other)?
+        };
+
+        if file_size == 0 {
+            if response.status() != StatusCode::OK {
+                return Err(Error::other(format!("post-import visibility check returned status {}; expected 200", response.status())));
+            }
+            return validate_full_response(response.headers(), 0);
+        }
+
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            return Err(Error::other(format!("post-import visibility check returned status {}; expected 206", response.status())));
+        }
+        let content_length = parse_content_length(response.headers())?;
+        if content_length != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("post-import visibility Content-Length mismatch: expected 1, got {content_length}"),
+            ));
+        }
+        let content_range = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|header| header.to_str().ok())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "post-import visibility check missing Content-Range"))?;
+        let (start, end, total) = parse_content_range(content_range)?;
+        if start == 0 && end == 0 && total == file_size {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("post-import visibility Content-Range mismatch: expected bytes 0-0/{file_size}, got {content_range}"),
+            ))
+        }
+    }
+}
+
+impl LocalCacheManager {
     pub async fn new(
         config: CacheConfig,
         settings: Arc<Settings>,
@@ -179,7 +448,7 @@ impl CacheManager {
                 info!("Start foreground cache scan due to low disk space");
             }
             new.scan_cache(static_range, 16, verify_cache).await?;
-            CacheManager::start_background_task(manager);
+            LocalCacheManager::start_background_task(manager);
         } else {
             // Background cache scan
             if verify_cache {
@@ -192,7 +461,7 @@ impl CacheManager {
                     error!("Cache scan error: {}", err);
                     let _ = shutdown.send(());
                 }
-                CacheManager::start_background_task(manager);
+                LocalCacheManager::start_background_task(manager);
             });
         }
 
@@ -212,11 +481,7 @@ impl CacheManager {
         .unwrap()
     }
 
-    pub async fn get_file(
-        self: &Arc<Self>,
-        info: &CacheFileInfo,
-        offset: Option<u64>,
-    ) -> CacheFileResult<impl Stream<Item = Result<Bytes, Error>> + use<>> {
+    pub async fn get_file(self: &Arc<Self>, info: &CacheFileInfo, offset: Option<u64>) -> CacheFileResult<CacheStream> {
         let path = info.to_path(&self.cache_dir);
 
         // Check exists and open file
@@ -312,7 +577,7 @@ impl CacheManager {
         }
     }
 
-    pub async fn import_cache(&self, info: &CacheFileInfo, file_path: &TempPath) {
+    pub async fn import_cache(&self, info: &CacheFileInfo, file_path: &TempPath) -> Result<(), Error> {
         let path = info.to_path(&self.cache_dir);
         let dir = path.parent().unwrap();
 
@@ -320,7 +585,7 @@ impl CacheManager {
             && let Err(err) = create_dir_all(dir).await
         {
             error!("Create cache directory fail: {}", err);
-            return;
+            return Err(err);
         }
 
         // Try remove existing file
@@ -331,19 +596,23 @@ impl CacheManager {
             // Can't cross fs move file, try copy.
             if let Err(err) = copy(file_path, &path).await {
                 error!("Import cache failed: {}", err);
-                return;
+                return Err(err);
             }
         }
 
         // Fix permission
         fix_permission(&path).await;
 
-        if let Some(size) = async_filesize(&path).await {
-            self.cache_state.lock().entry(info.static_range()).or_default().add_file(size);
+        let Some(size) = async_filesize(&path).await else {
+            let err = Error::other("imported cache file size unavailable");
+            error!("Import cache failed: {}", err);
+            return Err(err);
+        };
+        self.cache_state.lock().entry(info.static_range()).or_default().add_file(size);
 
-            self.metrics.cache_count.inc();
-            self.metrics.cache_size.inc_by(size);
-        }
+        self.metrics.cache_count.inc();
+        self.metrics.cache_size.inc_by(size);
+        Ok(())
     }
 
     pub async fn remove_cache(&self, info: &CacheFileInfo) -> Option<()> {
@@ -733,6 +1002,109 @@ async fn async_filesize_fast(path: &Path, metadata: &Metadata) -> Option<u64> {
     }
 }
 
+fn validate_full_response(headers: &reqwest::header::HeaderMap, file_size: u64) -> Result<(), Error> {
+    let content_length = parse_content_length(headers)?;
+    if content_length == file_size {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("rclone full GET Content-Length mismatch: expected {file_size}, got {content_length}"),
+        ))
+    }
+}
+
+fn validate_partial_response(headers: &reqwest::header::HeaderMap, offset: u64, file_size: u64) -> Result<(), Error> {
+    let expected_length = file_size
+        .checked_sub(offset)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("rclone range offset {offset} exceeds file size {file_size}")))?;
+    let content_length = parse_content_length(headers)?;
+    if content_length != expected_length {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("rclone range GET Content-Length mismatch: expected {expected_length}, got {content_length}"),
+        ));
+    }
+
+    let content_range = headers
+        .get(CONTENT_RANGE)
+        .and_then(|header| header.to_str().ok())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "rclone range GET missing Content-Range"))?;
+    let (start, end, total) = parse_content_range(content_range)?;
+    if start == offset && total == file_size && end.checked_sub(start).map(|span| span + 1) == Some(content_length) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "rclone range GET Content-Range mismatch: expected start={offset}, total={file_size}, len={content_length}; got {content_range}"
+            ),
+        ))
+    }
+}
+
+fn parse_content_length(headers: &reqwest::header::HeaderMap) -> Result<u64, Error> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.parse().ok())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "rclone GET missing or invalid Content-Length"))
+}
+
+fn parse_content_range(header: &str) -> Result<(u64, u64, u64), Error> {
+    let rest = header
+        .strip_prefix("bytes ")
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("invalid Content-Range prefix: {header}")))?;
+    let (range, total) = rest
+        .split_once('/')
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("invalid Content-Range total: {header}")))?;
+    let (start, end) = range
+        .split_once('-')
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("invalid Content-Range range: {header}")))?;
+    let start = start
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::InvalidData, format!("invalid Content-Range start: {header}")))?;
+    let end = end
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::InvalidData, format!("invalid Content-Range end: {header}")))?;
+    let total = total
+        .parse()
+        .map_err(|_| Error::new(ErrorKind::InvalidData, format!("invalid Content-Range total: {header}")))?;
+    Ok((start, end, total))
+}
+
+fn slash_path(path: &Path) -> Result<String, Error> {
+    let mut segments = Vec::new();
+    for component in path.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("cache relative path contains non-normal component: {path:?}")));
+        };
+        let segment = segment
+            .to_str()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("cache relative path is not UTF-8: {path:?}")))?;
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "cache relative path is empty"));
+    }
+    Ok(segments.join("/"))
+}
+
+fn url_path(relative_path: &str) -> String {
+    relative_path.split('/').map(percent_encode_segment).collect::<Vec<_>>().join("/")
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => encoded.push(byte as char),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 async fn delete_java_cache_data<P: AsRef<Path>>(data_dir: P) {
     let base = data_dir.as_ref();
     let _ = remove_file(base.join("pcache_info")).await;
@@ -931,19 +1303,31 @@ impl CacheFileInfo {
         self.hash
     }
 
-    fn to_path(&self, cache_dir: &Path) -> PathBuf {
+    pub fn cache_file_name(&self) -> String {
         let hash = const_hex::encode(self.hash);
-        let filename = if self.xres > 0 {
+        if self.xres > 0 {
             format!("{}-{}-{}-{}-{}", hash, self.size, self.xres, self.yres, self.mime_type)
         } else {
             format!("{}-{}-{}", hash, self.size, self.mime_type)
-        };
-        let base = cache_dir.as_os_str();
-        let mut path = PathBuf::with_capacity(base.len() + 7 + filename.len()); // base + 2 level dir + filename length
-        path.push(base);
+        }
+    }
+
+    pub fn cache_relative_path(&self) -> PathBuf {
+        let hash = const_hex::encode(self.hash);
+        let filename = self.cache_file_name();
+        let mut path = PathBuf::with_capacity(7 + filename.len()); // 2 level dir + filename length
         path.push(&hash[0..2]);
         path.push(&hash[2..4]);
         path.push(filename);
+        path
+    }
+
+    fn to_path(&self, cache_dir: &Path) -> PathBuf {
+        let relative = self.cache_relative_path();
+        let base = cache_dir.as_os_str();
+        let mut path = PathBuf::with_capacity(base.len() + 1 + relative.as_os_str().len());
+        path.push(base);
+        path.push(relative);
         path
     }
 
@@ -953,5 +1337,115 @@ impl CacheFileInfo {
 
     pub fn mime_type(&self) -> Mime {
         self.mime_type.to_mime()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn collect_cache_stream(stream: CacheStream) -> Vec<u8> {
+        stream
+            .try_fold(Vec::new(), |mut acc, chunk| async move {
+                acc.extend_from_slice(&chunk);
+                Ok(acc)
+            })
+            .await
+            .unwrap()
+    }
+
+    fn regular_file_count(path: &Path) -> usize {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| {
+                if path.is_dir() {
+                    regular_file_count(&path)
+                } else if path.is_file() {
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn cache_relative_path_matches_legacy_layout() {
+        let info = CacheFileInfo::from_file_id("0123456789abcdef0123456789abcdef01234567-12345-jpg").unwrap();
+        assert_eq!(info.cache_file_name(), "0123456789abcdef0123456789abcdef01234567-12345-jpg");
+        assert_eq!(info.cache_relative_path(), PathBuf::from("01").join("23").join(info.cache_file_name()));
+    }
+
+    #[tokio::test]
+    #[ignore = "integration test: requires an installed rclone binary and starts a local rclone subprocess"]
+    async fn rclone_backend_import_and_hit_full_and_range_integration() {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = config_dir.path().join("rclone.conf");
+        std::fs::write(&config_path, "[local]\ntype = local\n").unwrap();
+
+        let manager = Arc::new(
+            RcloneManager::start(
+                crate::rclone_manager::RcloneConfig::new(
+                    PathBuf::from("rclone"),
+                    config_path,
+                    format!("local:{}", remote_dir.path().display()),
+                    None,
+                    None,
+                    Some(Duration::from_secs(10)),
+                    None,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let cache = CacheManager::new_rclone(
+            CacheConfig::new(data_dir.path(), cache_dir.path(), temp_dir.path()),
+            manager.clone(),
+            Arc::new(Metrics::new()),
+        )
+        .await
+        .unwrap();
+
+        let body = b"0123456789abcdef";
+        let hash = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, body);
+        let info = CacheFileInfo {
+            hash: hash.as_ref().try_into().unwrap(),
+            size: body.len() as u32,
+            xres: 0,
+            yres: 0,
+            mime_type: FileType::Jpeg,
+        };
+
+        let mut tempfile = tempfile::NamedTempFile::new_in(temp_dir.path()).unwrap();
+        std::io::Write::write_all(&mut tempfile, body).unwrap();
+        let temp_path = tempfile.into_temp_path();
+
+        cache.import_cache(&info, &temp_path).await.unwrap();
+        assert!(remote_dir.path().join(info.cache_relative_path()).is_file());
+        assert_eq!(regular_file_count(cache_dir.path()), 0);
+        assert!(!data_dir.path().join("cache_state.dat").exists());
+
+        let full = match cache.get_file(&info, None).await {
+            CacheFileResult::Full(stream) => collect_cache_stream(stream).await,
+            CacheFileResult::NotFound => panic!("expected full remote cache hit, got miss"),
+            CacheFileResult::Fatal(err) => panic!("expected full remote cache hit, got fatal: {err}"),
+            CacheFileResult::Partial(_) => panic!("expected full remote cache hit, got partial"),
+        };
+        assert_eq!(&full[..], body);
+
+        let partial = match cache.get_file(&info, Some(4)).await {
+            CacheFileResult::Partial(stream) => collect_cache_stream(stream).await,
+            _ => panic!("expected partial remote cache hit"),
+        };
+        assert_eq!(&partial[..], &body[4..]);
+
+        manager.shutdown().await;
     }
 }
