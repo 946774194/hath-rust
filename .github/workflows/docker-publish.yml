@@ -11,6 +11,9 @@ on:
 env:
   # github.repository as <account>/<repo>
   IMAGE_NAME: ${{ github.repository }}
+  # Docker Hub publishing is optional. Forks/new repos usually do not have these set.
+  DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+  DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
 jobs:
   Build:
@@ -68,11 +71,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Login to Docker Hub
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         uses: docker/login-action@v4
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: Docker Hub metadata image
+        id: dockerhub-image
+        shell: bash
+        run: |
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            echo "image=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          fi
 
       # Extract metadata (tags, labels) for Docker
       # https://github.com/docker/metadata-action
@@ -84,7 +95,7 @@ jobs:
         with:
           images: |
             ghcr.io/${{ env.IMAGE_NAME }}
-            ${{ env.IMAGE_NAME }}
+            ${{ steps.dockerhub-image.outputs.image }}
 
       # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action
@@ -151,11 +162,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Login to Docker Hub
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         uses: docker/login-action@v4
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: Docker Hub metadata image
+        id: dockerhub-image
+        shell: bash
+        run: |
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            echo "image=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          fi
 
       # Extract metadata (tags, labels) for Docker
       # https://github.com/docker/metadata-action
@@ -168,7 +187,7 @@ jobs:
           flavor: suffix=-tiny,onlatest=true
           images: |
             ghcr.io/${{ env.IMAGE_NAME }}
-            ${{ env.IMAGE_NAME }}
+            ${{ steps.dockerhub-image.outputs.image }}
 
       # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action
