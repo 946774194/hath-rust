@@ -27,7 +27,7 @@ http-range-header = "0.4.2"
 httpdate = "1.0.3"
 hyper = { version = "1.9.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio", "service"] }
-idna_adapter = "~1.0.0" # Pin 1.0 to disable url idna support
+idna_adapter = "~1.2.2" # Pin 1.0 to disable url idna support
 inquire = { version = "0.9.4", default-features = false, features = ["crossterm"] }
 log = { version = "0.4.29", features = ["std"] }
 mime = "0.3.17"
